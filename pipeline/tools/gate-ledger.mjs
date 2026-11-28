@@ -16,6 +16,7 @@
 //   node pipeline/tools/gate-ledger.mjs verify <ledgerPath>
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 
@@ -125,6 +126,38 @@ function appendEntry(ledgerPath, entryWithoutHash) {
 const argv = process.argv.slice(2);
 const cmd = argv[0];
 const ledgerPath = argv[1];
+
+if (cmd === "demo" && argv.length === 1) {
+  const demoDir = fs.mkdtempSync(path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), "gate-ledger-demo-"));
+  const demoPath = path.join(demoDir, "gate-ledger.jsonl");
+  appendEntry(demoPath, {
+    timestamp: new Date().toISOString(), phase: "00", gate: "GENESIS", status: "passed",
+    command: "gate-ledger demo", exitCode: 0, commit: detectGitCommit(),
+    filesGivenToVerifier: [], modelFamily: "script-only", note: "demo genesis", prevHash: GENESIS_PREV,
+  });
+  appendEntry(demoPath, {
+    timestamp: new Date().toISOString(), phase: "00", gate: "G0", status: "passed",
+    command: "self-test", exitCode: 0, commit: detectGitCommit(),
+    filesGivenToVerifier: [], modelFamily: "script-only", note: "demo record",
+    prevHash: validateAndReadLedger(demoPath).entries.at(-1).hash,
+  });
+  if (!validateAndReadLedger(demoPath).ok) {
+    console.error("gate-ledger demo: fresh ledger did not verify");
+    process.exit(1);
+  }
+  const lines = fs.readFileSync(demoPath, "utf8").trimEnd().split("\n");
+  const edited = JSON.parse(lines[1]);
+  edited.status = "failed";
+  lines[1] = JSON.stringify(edited);
+  fs.writeFileSync(demoPath, `${lines.join("\n")}\n`, "utf8");
+  if (validateAndReadLedger(demoPath).ok) {
+    console.error("gate-ledger demo: failed to detect an edited line");
+    process.exit(1);
+  }
+  console.log("gate-ledger demo: intact chain verified; edited line detected");
+  fs.rmSync(demoDir, { recursive: true, force: true });
+  process.exit(0);
+}
 
 if (!cmd || !ledgerPath || !["init", "record", "run", "verify"].includes(cmd)) {
   console.error("Usage: gate-ledger.mjs <init|record|run|verify> <ledgerPath> [options]");
