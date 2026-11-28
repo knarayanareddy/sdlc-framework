@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdlc-framework.local/schemas/gate-ledger-entry.schema.json",
+  "title": "SDLC Gate Ledger JSONL Entry (docs/gate-ledger.jsonl)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "timestamp",
+    "phase",
+    "gate",
+    "status",
+    "command",
+    "exitCode",
+    "commit",
+    "filesGivenToVerifier",
+    "modelFamily",
+    "note",
+    "prevHash",
+    "hash"
+  ],
+  "properties": {
+    "timestamp": { "type": "string", "format": "date-time" },
+    "phase": { "type": "string", "pattern": "^(0[0-9]|1[0-2])$" },
+    "gate": {
+      "type": "string",
+      "enum": ["GENESIS", "G0", "G1", "G2", "G3", "G4", "G5", "G7", "G9", "G10", "G11", "G12"]
+    },
+    "status": {
+      "type": "string",
+      "enum": ["passed", "failed", "NOT_VERIFIED"]
+    },
+    "command": { "type": "string" },
+    "exitCode": { "type": "integer" },
+    "commit": { "type": "string", "minLength": 1 },
+    "filesGivenToVerifier": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "modelFamily": { "type": "string", "minLength": 1 },
+    "note": { "type": "string" },
+    "prevHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "hash": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+  }
+}

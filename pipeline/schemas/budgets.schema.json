@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdlc-framework.local/schemas/budgets.schema.json",
+  "title": "SDLC Pipeline Control Plane Budgets (docs/00-control/budgets.json)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "maxRepairLoopsPerDefect",
+    "maxRedteamFullRounds",
+    "perPhase",
+    "perSlice"
+  ],
+  "properties": {
+    "maxRepairLoopsPerDefect": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5,
+      "default": 3
+    },
+    "maxRedteamFullRounds": {
+      "type": "integer",
+      "minimum": 2,
+      "maximum": 5,
+      "default": 3
+    },
+    "perPhase": {
+      "type": "object",
+      "description": "Keyed by phase number ('00'..'12') or 'default'.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["maxToolCalls", "maxWallClockMinutes"],
+        "properties": {
+          "maxToolCalls": { "type": "integer", "minimum": 1 },
+          "maxWallClockMinutes": { "type": "integer", "minimum": 1 },
+          "maxCostUsd": { "type": "number", "minimum": 0 }
+        }
+      }
+    },
+    "perSlice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["maxTokens", "maxWallClockMinutes", "maxToolCalls", "tripwireTargetMinutes"],
+      "properties": {
+        "maxTokens": { "type": "integer", "minimum": 1000 },
+        "maxWallClockMinutes": { "type": "integer", "minimum": 1 },
+        "maxToolCalls": { "type": "integer", "minimum": 1 },
+        "tripwireTargetMinutes": { "type": "integer", "minimum": 1, "default": 10 }
+      }
+    }
+  }
+}

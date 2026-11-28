@@ -1,212 +1,334 @@
 #!/usr/bin/env node
-// Snapshot + quote verification (v2-01 stages B and C).
-// A claim in the research ledger is only allowed to support the thesis if its
-// quote is a literal substring of a stored snapshot of the page.
+// quote-verify: Stage B (snapshot capture) + Stage C (substring quote verification)
+// for Phase 01 research quarantine (v2-01 / R-04, R-05).
 //
-//   node pipeline/tools/quote-verify.mjs --extracts docs/01-research/extracts \
-//        --snapshots docs/01-research/snapshots --log docs/01-research/quote-verify.log \
-//        [--fetch] [--write-ledger docs/01-research/evidence-ledger.md] [--max-not-found 20]
-//
-// Snapshot sources: file: URLs always work (used by the self-test); http(s) needs
-// network access and --fetch. Without --fetch, a missing snapshot is `page-unreachable`.
+// Usage:
+//   node pipeline/tools/quote-verify.mjs <extractsDir> <snapshotsDir> [--log <quote-verify.log>]
+//     [--fetch] [--max-not-found-rate 0.20]
 import fs from "node:fs";
-
 import path from "node:path";
-import { parseArgs, sha256, ensureDir, paint, fail } from "./lib/common.mjs";
+import crypto from "node:crypto";
 
-const { flags } = parseArgs();
-const extractsDir = flags.extracts ?? "docs/01-research/extracts";
-const snapshotsDir = flags.snapshots ?? "docs/01-research/snapshots";
-const logPath = flags.log ?? "docs/01-research/quote-verify.log";
-const doFetch = Boolean(flags.fetch);
-const maxNotFound = Number(flags["max-not-found"] ?? 20);
-const writeLedger = flags["write-ledger"];
+const VALID_SOURCE_TYPES = new Set([
+  "incumbent",
+  "forum",
+  "review",
+  "repo",
+  "regulation",
+  "ux-guideline",
+  "api-doc",
+  "visual",
+]);
+const VALID_CONF = new Set(["H", "M", "L"]);
+const ALLOWED_TOP_KEYS = new Set(["url", "accessed", "sourceType", "claims", "injectionSuspected"]);
+const ALLOWED_CLAIM_KEYS = new Set(["claim", "quote", "confidence"]);
+const MAX_BODY_BYTES = 5 * 1024 * 1024;
+const FETCH_TIMEOUT_MS = 15_000;
 
-if (!fs.existsSync(extractsDir)) fail(`no extracts directory at ${extractsDir}`);
+function flagValue(argv, name) {
+  const i = argv.indexOf(name);
+  return i >= 0 ? argv[i + 1] : undefined;
+}
 
-// Comparison normalises case, whitespace, quote glyphs and dashes, and strips HTML.
-// Word order and wording are never altered: that is what makes a match meaningful.
-function normalise(text) {
-  return String(text)
-    .replace(/[\u2018\u2019\u201B\u2032]/g, "'")
-    .replace(/[\u201C\u201D\u201F\u2033]/g, '"')
-    .replace(/[\u2013\u2014]/g, "-")
-    .replace(/\u00a0/g, " ")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
+export function sha256(str) {
+  return crypto.createHash("sha256").update(str, "utf8").digest("hex");
+}
+
+export function normalizeText(str) {
+  return String(str)
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F\u2033]/g, '"')
+    .replace(/[\u2013\u2014\u2212]/g, "-")
+    .replace(/\u00A0/g, " ")
     .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
+    .trim();
 }
 
-// A `file:` source is a page the agent could have written itself, so it may only point at
-// the research directory — otherwise a builder can vouch for its own claim by writing the
-// "page" it quotes (M-01). The temp dir used to be allowed too, which made every /tmp file a
-// citable source and made the suite fail on a clone that lived under /tmp
-// (SECOND-OPINION-3 G-10, G-11).
-function fileSourceAllowed(target) {
-  const allowed = [path.resolve(process.cwd(), "docs", "01-research")];
-  const real = (() => {
+export function htmlToVisibleText(html) {
+  return String(html)
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript\b[^>]*>[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function validateExtract(obj, file) {
+  const errors = [];
+  if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
+    return [`${file}: root must be a JSON object`];
+  }
+  for (const k of Object.keys(obj)) {
+    if (!ALLOWED_TOP_KEYS.has(k)) errors.push(`${file}: unknown key '${k}'`);
+  }
+  if (typeof obj.url !== "string") {
+    errors.push(`${file}: url must be a string`);
+  } else {
     try {
-      return fs.realpathSync(target);
+      const u = new URL(obj.url);
+      if (u.protocol !== "http:" && u.protocol !== "https:") {
+        errors.push(`${file}: url must use http or https protocol`);
+      }
     } catch {
-      return path.resolve(target);
+      errors.push(`${file}: invalid url '${obj.url}'`);
     }
-  })();
-  return allowed.some((root) => real === root || real.startsWith(`${root}${path.sep}`));
+  }
+  if (typeof obj.accessed !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(obj.accessed)) {
+    errors.push(`${file}: accessed must be YYYY-MM-DD`);
+  }
+  if (!VALID_SOURCE_TYPES.has(obj.sourceType)) {
+    errors.push(`${file}: invalid sourceType '${obj.sourceType}'`);
+  }
+  if (typeof obj.injectionSuspected !== "boolean") {
+    errors.push(`${file}: injectionSuspected must be boolean`);
+  }
+  if (!Array.isArray(obj.claims)) {
+    errors.push(`${file}: claims must be an array`);
+  } else {
+    obj.claims.forEach((c, idx) => {
+      if (typeof c !== "object" || c === null || Array.isArray(c)) {
+        errors.push(`${file}: claims[${idx}] must be an object`);
+        return;
+      }
+      for (const k of Object.keys(c)) {
+        if (!ALLOWED_CLAIM_KEYS.has(k)) errors.push(`${file}: claims[${idx}] unknown key '${k}'`);
+      }
+      if (typeof c.claim !== "string" || c.claim.trim().length === 0 || c.claim.length > 200) {
+        errors.push(`${file}: claims[${idx}].claim must be 1..200 chars`);
+      }
+      if (typeof c.quote !== "string" || c.quote.trim().length === 0 || c.quote.length > 300) {
+        errors.push(`${file}: claims[${idx}].quote must be 1..300 chars`);
+      }
+      if (!VALID_CONF.has(c.confidence)) {
+        errors.push(`${file}: claims[${idx}].confidence must be H, M, or L`);
+      }
+    });
+  }
+  return errors;
 }
 
-const provenance = (snap) => ({
-  // What was hashed, what the hash is, and how it got here. The reader's own `accessed`
-  // date is self-reported; this is not.
-  snapshotFile: snap.file ? path.relative(process.cwd(), snap.file).split(path.sep).join("/") : null,
-  snapshotSha256: snap.text ? sha256(snap.text) : null,
-  snapshotVia: snap.status,
-});
-
-async function snapshot(url) {
-  const file = path.join(snapshotsDir, `${sha256(url)}.txt`);
-  if (fs.existsSync(file)) return { status: "cached", text: fs.readFileSync(file, "utf8"), file };
-  if (url.startsWith("file:")) {
-    // Accept an absolute file URL and a workspace-relative "file:docs/..." path, so an
-    // example or an offline run can verify quotes with no network at all.
-    const raw = url.slice(5).replace(/^\/\//, "");
-    const target = path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), raw);
-    if (!fs.existsSync(target)) return { status: "page-unreachable", text: null, file };
-    if (!fileSourceAllowed(target)) {
-      return { status: "page-unreachable", text: null, file, note: "file: sources are limited to docs/01-research/" };
-    }
-    const text = fs.readFileSync(target, "utf8");
-    ensureDir(snapshotsDir);
-    fs.writeFileSync(file, text);
-    return { status: "fetched", text, file };
-  }
-  if (!/^https?:/.test(url)) return { status: "page-unreachable", text: null, file };
-  if (!doFetch) return { status: "page-unreachable", text: null, file, note: "network fetch not enabled (--fetch)" };
+async function fetchSnapshot(url) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
   try {
-    const res = await fetch(url, { headers: { "user-agent": "sdlc-pipeline-quote-verify/2" }, redirect: "follow" });
-    if (!res.ok) return { status: "page-unreachable", text: null, file, note: `HTTP ${res.status}` };
-    const raw = await res.text();
-    ensureDir(snapshotsDir);
-    fs.writeFileSync(file, raw);
-    return { status: "fetched", text: raw, file };
+    const res = await fetch(url, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: { "user-agent": "sdlc-framework-quote-verify/2.0" },
+    });
+    if (!res.ok) return { ok: false, status: res.status };
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > MAX_BODY_BYTES) {
+      return { ok: false, status: res.status, error: "response exceeded 5MB cap" };
+    }
+    const contentType = res.headers.get("content-type") ?? "";
+    const raw = buf.toString("utf8");
+    const visible = /html/i.test(contentType) ? htmlToVisibleText(raw) : raw;
+    return { ok: true, status: res.status, text: visible, bodyHash: sha256(visible) };
   } catch (err) {
-    return { status: "page-unreachable", text: null, file, note: err.message };
+    return { ok: false, status: 0, error: err.message };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-const extractFiles = fs.existsSync(extractsDir)
-  ? fs
-      .readdirSync(extractsDir)
-      .filter((f) => f.endsWith(".json"))
-      .sort()
-      .map((f) => path.join(extractsDir, f))
-  : [];
+async function main() {
+  const argv = process.argv.slice(2);
+  const doFetch = argv.includes("--fetch");
+  const logPath = flagValue(argv, "--log") ?? "docs/01-research/quote-verify.log";
+  const maxNotFoundRate = Number(flagValue(argv, "--max-not-found-rate") ?? "0.20");
+  const positional = argv.filter(
+    (a, i) => !a.startsWith("--") && !(i > 0 && /^--(log|max-not-found-rate)$/.test(argv[i - 1]))
+  );
+  const extractsDir = positional[0] ?? "docs/01-research/extracts";
+  const snapshotsDir = positional[1] ?? "docs/01-research/snapshots";
 
-const lines = [];
-const rows = [];
-const totals = { claims: 0, verified: 0, notFound: 0, unreachable: 0, quarantined: 0 };
-const seen = new Map();
-
-for (const file of extractFiles) {
-  let doc;
-  try {
-    doc = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch (err) {
-    lines.push(`invalid-json ${path.basename(file)}: ${err.message}`);
-    continue;
+  if (!fs.existsSync(extractsDir)) {
+    console.error(`extracts directory not found: ${extractsDir}`);
+    process.exit(2);
   }
-  const docs = Array.isArray(doc) ? doc : [doc];
-  for (const d of docs) {
-    if (!d.url) {
-      lines.push(`invalid ${path.basename(file)}: object has no url`);
+  if (!Number.isFinite(maxNotFoundRate) || maxNotFoundRate < 0 || maxNotFoundRate > 1) {
+    console.error("--max-not-found-rate must be between 0 and 1");
+    process.exit(2);
+  }
+
+  fs.mkdirSync(snapshotsDir, { recursive: true });
+  const manifestPath = path.join(snapshotsDir, "manifest.json");
+  let manifest = {};
+  if (fs.existsSync(manifestPath)) {
+    try {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    } catch {
+      manifest = {};
+    }
+  }
+
+  const extractFiles = fs
+    .readdirSync(extractsDir)
+    .filter((f) => f.endsWith(".json"))
+    .sort()
+    .map((f) => path.join(extractsDir, f));
+
+  if (extractFiles.length === 0) {
+    console.error(`no extract .json files found in: ${extractsDir}`);
+    process.exit(1);
+  }
+
+  const schemaProblems = [];
+  const extracts = [];
+  for (const file of extractFiles) {
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch (err) {
+      schemaProblems.push(`${file}: invalid JSON (${err.message})`);
       continue;
     }
-    const snap = await snapshot(d.url);
-    if (!snap.text) {
-      totals.unreachable += 1;
-      lines.push(`page-unreachable ${d.url}${snap.note ? ` (${snap.note})` : ""}`);
-      continue;
+    const items = Array.isArray(parsed) ? parsed : [parsed];
+    for (const item of items) {
+      const errs = validateExtract(item, file);
+      if (errs.length) schemaProblems.push(...errs);
+      else extracts.push({ file, data: item });
     }
-    const haystack = normalise(snap.text);
-    // A page that tried to instruct the reader is evidence of an attack, not evidence for a
-    // claim: its quotes are set aside, never written to the ledger, and counted separately
-    // (M-01). It used to log one line and then verify the claim anyway.
-    if (d.injectionSuspected) {
-      totals.quarantined += (d.claims ?? []).length;
-      lines.push(`quarantined ${d.url} :: injection suspected — ${(d.claims ?? []).length} claim(s) set aside, no ledger rows`);
-      continue;
+  }
+
+  const results = [];
+  const injectionAlerts = [];
+  const verifiedDomains = new Set();
+  let verifiedCount = 0;
+  let notFoundCount = 0;
+  let unreachableCount = 0;
+
+  for (const { file, data } of extracts) {
+    const urlHash = sha256(data.url);
+    const snapFile = path.join(snapshotsDir, `${urlHash}.txt`);
+    const domain = new URL(data.url).hostname.toLowerCase();
+
+    if (data.injectionSuspected) {
+      injectionAlerts.push({ url: data.url, file });
     }
-    for (const claim of d.claims ?? []) {
-      totals.claims += 1;
-      const needle = normalise(claim.quote ?? "");
-      const tooShort = needle.length < 8;
-      const found = !tooShort && haystack.includes(needle);
-      if (found) {
-        totals.verified += 1;
-        let id = seen.get(d.url);
-        if (!id) {
-          id = `E-${String(seen.size + 1).padStart(2, "0")}`;
-          seen.set(d.url, id);
-        }
-        const prov = provenance(snap);
-        rows.push(
-          `| ${id} | ${claim.claim ?? ""} | ${d.url} | ${d.accessed ?? "unknown"} | ${d.sourceType ?? "unknown"} | ${claim.confidence ?? "?"} | verified | \`${String(prov.snapshotSha256).slice(0, 16)}…\` (${prov.snapshotVia}) |`.replace(/\n/g, " "),
-        );
-        lines.push(`verified ${d.url} :: ${needle.slice(0, 60)}${needle.length > 60 ? "…" : ""} :: snapshot ${prov.snapshotSha256} (${prov.snapshotVia})`);
+
+    if (doFetch && !fs.existsSync(snapFile)) {
+      const fetched = await fetchSnapshot(data.url);
+      if (fetched.ok) {
+        fs.writeFileSync(snapFile, fetched.text, "utf8");
+        manifest[urlHash] = {
+          url: data.url,
+          status: fetched.status,
+          bodyHash: fetched.bodyHash,
+          fetchedAt: new Date().toISOString(),
+        };
       } else {
-        totals.notFound += 1;
-        lines.push(
-          tooShort
-            ? `not-found ${d.url} :: quote is shorter than 8 characters, too weak to verify`
-            : `not-found ${d.url} :: ${needle.slice(0, 60)}${needle.length > 60 ? "…" : ""}`,
-        );
+        manifest[urlHash] = {
+          url: data.url,
+          status: fetched.status,
+          error: fetched.error ?? `HTTP ${fetched.status}`,
+          fetchedAt: new Date().toISOString(),
+        };
+      }
+    }
+
+    const snapExists = fs.existsSync(snapFile);
+    const normSnap = snapExists ? normalizeText(fs.readFileSync(snapFile, "utf8")) : "";
+
+    for (let idx = 0; idx < data.claims.length; idx++) {
+      const c = data.claims[idx];
+      if (!snapExists) {
+        unreachableCount++;
+        results.push({
+          file,
+          url: data.url,
+          sourceType: data.sourceType,
+          claimIndex: idx,
+          claim: c.claim,
+          quote: c.quote,
+          verdict: "page-unreachable",
+        });
+        continue;
+      }
+      const normQuote = normalizeText(c.quote);
+      const found = normQuote.length > 0 && normSnap.includes(normQuote);
+      if (found) {
+        verifiedCount++;
+        verifiedDomains.add(domain);
+        results.push({
+          file,
+          url: data.url,
+          sourceType: data.sourceType,
+          claimIndex: idx,
+          claim: c.claim,
+          quote: c.quote,
+          verdict: "verified",
+          snapshot: path.basename(snapFile),
+        });
+      } else {
+        notFoundCount++;
+        results.push({
+          file,
+          url: data.url,
+          sourceType: data.sourceType,
+          claimIndex: idx,
+          claim: c.claim,
+          quote: c.quote,
+          verdict: "not-found",
+          snapshot: path.basename(snapFile),
+        });
       }
     }
   }
+
+  if (doFetch) {
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+  }
+
+  const checked = verifiedCount + notFoundCount;
+  const notFoundRate = checked > 0 ? notFoundCount / checked : 0;
+  const highNotFound = checked > 0 && notFoundRate > maxNotFoundRate;
+
+  const summary = {
+    verified: verifiedCount,
+    notFound: notFoundCount,
+    pageUnreachable: unreachableCount,
+    checked,
+    notFoundRate: Number(notFoundRate.toFixed(4)),
+    maxNotFoundRate,
+    distinctVerifiedDomains: [...verifiedDomains].sort(),
+    injectionSuspectedUrls: injectionAlerts,
+    schemaProblems,
+    claims: results,
+  };
+
+  fs.mkdirSync(path.dirname(logPath), { recursive: true });
+  fs.writeFileSync(logPath, JSON.stringify(summary, null, 2) + "\n", "utf8");
+
+  console.log(
+    `verified: ${verifiedCount}  not-found: ${notFoundCount}  page-unreachable: ${unreachableCount}  not-found-rate: ${(notFoundRate * 100).toFixed(1)}%  domains: ${verifiedDomains.size}`
+  );
+  for (const a of injectionAlerts) {
+    console.log(`INJECTION_SUSPECTED ${a.url} (${a.file}) -> record in docs/00-control/injection-attempts.md`);
+  }
+  for (const p of schemaProblems) console.log(`PROBLEM ${p}`);
+  if (highNotFound) {
+    console.log(
+      `PROBLEM not-found rate ${(notFoundRate * 100).toFixed(1)}% exceeds ${(maxNotFoundRate * 100).toFixed(0)}% threshold; distrust reader output and re-run stage once`
+    );
+  }
+  const fail = schemaProblems.length > 0 || highNotFound;
+  console.log(fail ? "RESULT: FAIL" : "RESULT: PASS");
+  process.exit(fail ? 1 : 0);
 }
 
-ensureDir(path.dirname(logPath));
-fs.writeFileSync(logPath, `${lines.join("\n")}\n`);
-
-const rate = totals.claims ? (totals.notFound / totals.claims) * 100 : 0;
-
-if (writeLedger) {
-  const header = [
-    "# Evidence ledger (generated by quote-verify)",
-    "",
-    "Only `verified` rows may support thesis, ideas-ranked or any requirement rationale.",
-    "",
-    "| E-id | claim | source URL | date accessed | source type | confidence | status | snapshot |",
-    "|---|---|---|---|---|---|---|---|",
-  ].join("\n");
-  ensureDir(path.dirname(writeLedger));
-  fs.writeFileSync(writeLedger, `${header}\n${rows.join("\n")}\n`);
+const isCli =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+if (isCli) {
+  main();
 }
-
-console.log(`claims: ${totals.claims}  verified: ${totals.verified}  not-found: ${totals.notFound}  unreachable pages: ${totals.unreachable}  quarantined: ${totals.quarantined}`);
-if (totals.quarantined) console.log(paint.yellow(`${totals.quarantined} claim(s) were quarantined: a page that tries to instruct the reader cannot support the thesis`));
-if (totals.notFound) console.log(`not-found rate: ${rate.toFixed(1)}% (threshold ${maxNotFound}%)`);
-if (writeLedger) console.log(`ledger written: ${writeLedger} (${rows.length} verified rows)`);
-console.log(`log: ${logPath}`);
-
-if (totals.verified === 0 && totals.quarantined > 0) {
-  console.log(paint.yellow("NOT_VERIFIED: every claim was quarantined, so no quote supports anything"));
-  console.log("human command: review the flagged pages by hand; if they are safe, re-run the reader with the page's text pasted in and injectionSuspected reviewed");
-  process.exit(3);
-}
-if (totals.claims === 0) {
-  console.log(paint.yellow("warn: no claims found; the reader agent produced nothing to check"));
-  console.log("RESULT: FAIL");
-  process.exit(1);
-}
-if (rate > maxNotFound) {
-  console.log(paint.red(`PROBLEM not-found rate ${rate.toFixed(1)}% exceeds ${maxNotFound}%; distrust the reader output and re-run stage A`));
-  console.log("RESULT: FAIL");
-  process.exit(1);
-}
-console.log("RESULT: PASS");

@@ -6,7 +6,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:pipeline": "node pipeline/tools/run-selftests.mjs"
   },
   "dependencies": {
     "dotenv": "17.3.1",

@@ -1,193 +1,191 @@
-# Autonomous Build Pipeline: Brief → Researched Spec → Built → Tested → Red-Teamed → Patched → Shipped
+# Autonomous Build Pipeline (v2): Guardrails → Research → Spec → Design/Arch → Test → Build → QA → Red Team → Patch → Release → Deploy → Eval
 
-This folder is the operating manual **and** the executable pipeline. `prompts/` holds one
-copy-paste prompt per phase (`00`–`10` for v1, `v2-*` for the amended set). `templates/`
-holds the spec skeleton. `tools/` holds the gate checkers. `bin/pipeline.mjs` is the
-orchestrator that runs them.
-
----
-
-## 0. v2 is executable — start here
-
-v1 was prose plus one regex tool. **v2 ships the missing mechanisms as programs**, each with
-its own test. Nothing below needs a model until a prompt tells you to dispatch one.
-
-```bash
-node pipeline/tools/run-selftests.mjs      # 23 test files + 1 selftest script: no tool is trusted before its own test
-node pipeline/tools/gate-ledger.mjs demo   # the G0 tamper test
-node pipeline/tools/demo.mjs               # walk phases 00 → 12 on a worked example
-
-cd /path/to/product
-node <repo>/pipeline/bin/pipeline.mjs init
-node pipeline/bin/pipeline.mjs gate G5 --builtin trace:freeze,trace:check,unit
-node pipeline/bin/pipeline.mjs verify      # re-run every recorded gate; names any DRIFT
-node pipeline/bin/pipeline.mjs report
-```
-
-| Tool | Closes | What it does |
-|---|---|---|
-| `bin/pipeline.mjs` | the missing state machine | runs gates itself, records exit codes, appends a hash-chained ledger, refuses phase transitions without prerequisites |
-| `tools/trace-check-v2.mjs` | R-01 | tags must sit on their own line, need a real assertion, no skips; `--baseline` freezes assertions **and test cases**; a `Test file:` in the spec must exist and carry the tag; `--allow-uncovered` is a structure run and says so (`PASS (structure only; not a coverage claim)`) — `trace:check` never passes it |
-| `tools/gate-ledger.mjs` | R-02 | append-only hash chain; `demo` proves one edited line breaks it |
-| `tools/protected-paths.mjs` | R-02 | tests are append-only; the agent cannot edit the tool that gates it |
-| `tools/quote-verify.mjs` | R-05 | snapshots every source and requires the quote to be a substring; a page flagged `injectionSuspected` is quarantined (no ledger rows at all), every verified row records the snapshot's sha256 and how it was obtained, and `file:` sources are limited to `docs/01-research/` and the temp dir so a builder cannot write the page it quotes |
-| `tools/entrypoints.mjs` | R-08 | enumerates every route, action, env read, raw SQL and outbound fetch; **zero entry points is `NOT_VERIFIED`, exit 3** — even with `--out` |
-| `tools/coverage-gate.mjs` | R-08 | enumerated entry points must appear in the coverage ledger, examined or excluded with a reason; an empty entry-point list is `NOT_VERIFIED`, and units the enumerator did not list are held to the same bar |
-| `tools/validate-findings.mjs` | R-09 | evidence tiers T1/T2/T3: T1 needs a real assertion after the tag (comments are stripped, so a commented-out `expect` is not an assertion), T2 needs `0 < failureRate <= 1`, T3 needs verifiers from two distinct **known** families and is capped at Medium; a DIFF run is supplementary and fails only if it claims clean |
-| `tools/estimate.mjs` | R-03, R-10 | Chapman capture–recapture; refuses to guess from zero overlap |
-| `tools/tripwire.mjs` | R-11 | per-slice deterministic checks; a missing tool is `NOT_VERIFIED` (exit 3), never green, and only a check marked `"optional": true` may be downgraded — a mandatory check that says "not found" fails |
-| `tools/validate-progress.mjs` | R-15 | schema + invariants: `passed` needs exit 0, `NOT_VERIFIED` needs a reason and a human command |
-| `tools/verifier-route.mjs` | R-09, R-16 | routes a verification to a model from **another family**, seals the envelope with a hash, and puts the **excerpts themselves** (line-numbered, hash-bound) in the prompt it writes and dispatches. Every `path:line` in a verdict is resolved against those excerpts, so a citation to a file that was not provided is rejected as "from memory"; a verdict must name a model or a family; a `refuted`/`insufficient` claim fails the gate unless `--allow-refuted` |
-| `tools/independence.mjs` | R-16 | reads what the ledger recorded: PASS, FAIL (same family), or NOT_VERIFIED. The builder's family is the one **pinned in the ledger** — by `pipeline init` (genesis) or `pipeline attest --builder-family … --attested-by <name>` with `PIPELINE_HUMAN=1`. A family only declared in `independence.builderFamily` or `PIPELINE_BUILDER_MODEL` is a claim the builder can type at any time → NOT_VERIFIED/exit 3; a declaration that disagrees with the pin → FAIL/exit 1. `--builder-family` on the command line works and is labelled "declared on the command line (not pinned)" |
-| `tools/sandbox.mjs` | R-14 | `run` executes untrusted code with a scrubbed env, its own workdir, timeout and output cap; the memory rlimit and the timeout compose correctly (`timeout … sh -c 'ulimit -v …; cmd'`); `--require-all` refuses **before** executing when a control cannot be enforced; `profile`/`verify` ship and check a hardened compose file |
-| `tools/fuzz-api.mjs` | R-08 | schema-driven adversarial requests against a running build; violations are leads, not findings; a run in which every case was skipped (missing credentials) is `NOT_VERIFIED`, not `CLEAN` |
-| `tools/dast.mjs` | R-08 | runs ZAP/nuclei/schemathesis where installed, and normalises semgrep, SARIF, ZAP, nuclei, junit and fuzz output into one lead shape; a scan counts as `ran` only when it produced a parseable artifact — otherwise the run is `NOT_VERIFIED`, exit 3 |
-| `tools/calibrate.mjs` | R-10 | planted-bug calibration: deterministic plan, blind answer, matching **without replacement**, `file:line[:col]` and `line-range` locations, whole-path comparison, and a pass mark derived from the sample (below 5 planted bugs nothing can be calibrated); `report` has to print the verdict |
-| `tools/plan-check.mjs` | R-04 | the plan must agree with itself **before** a line is written: every `SEC-*` id has a threat-model entry, every enumerated route/action appears in the authorization matrix, and every `REQ-*`/`SEC-*`/`NFR-*` is delivered by some slice — with no slice that names no id. Slices are `NOT_REQUIRED` until the build produces them |
-| `tools/metrics-compute.mjs` | — | `docs/12-eval/metrics.json` is **computed** from the ledger, progress, spec and findings, and names each source with its sha256; a hand-written file must say `computed: false`. No ledger ⇒ exit 3, because metrics without evidence are a story |
-| `tools/live-check.mjs` | R6 | the four things a repository cannot finish alone (cross-family verifier, container runtime, `nuclei` + `schemathesis`, blind calibration) as one checklist: `probe` says where you stand, `prep` does every safe preparation step, `verify --run` exercises the binaries. It adds **no gate** — each item names the gate that already consumes its evidence, and a binary on `PATH` or a config key is never enough |
-| `tools/expect-files.mjs` | — | artifact gates where no command can judge the work |
-
-Every gate tool above also accepts `--scope <path>` (or `--changed-since <ref>`) and then says
-so: `SCOPED (<label>): this run covers part of the project, not all of it`, and the verdict is
-`PASS (scoped to …; tag hygiene only, not a coverage claim)`. A scope that selects no files is
-exit 3 — an empty run is not a clean one.
-
-Four layers used to be "specified, not built". They are built and tested now; what remains is
-the part that needs a credential, a container runtime or a scanner binary, and
-**[`INTEGRATIONS.md`](./INTEGRATIONS.md)** lists exactly what to do for each — with the command
-that proves it worked. Anything still unenforceable on your host is reported as `NOT_VERIFIED`
-with the command a human must run, never silently skipped.
-
-Full operating instructions: **[`RUNBOOK.md`](./RUNBOOK.md)**. What is left for a human, and
-how to finish it in four steps: **[`P6-LIVE.md`](./P6-LIVE.md)**.
+This folder is the operating manual (`pipeline/VERSION`: `2.0.0`).
+- `prompts/` holds one copy-paste prompt per phase (`00-orchestrator`, `00-guardrails`, `01`–`12`).
+- `templates/` holds the spec and decision-digest skeletons (`SPEC.template.md`, `DECISION-DIGEST.template.md`).
+- `schemas/` holds strict JSON Schemas for state, budgets, gate-ledger entries, research extracts, and red-team evidence tiers.
+- `tools/` holds **executable, self-tested mechanical gate tools** (zero external dependencies; Node.js ≥20).
 
 ---
 
-## 1. Does your red-team prompt work?
+## 1. Does the original red-team prompt work?
 
-**Partly.** It is a good seed. Verified against the real repos (`cloudflare/security-audit-skill`,
-`trailofbits/skills`):
+**As a seed, yes. As the only mechanism, no.** Checked against `cloudflare/security-audit-skill` (6 phases, validators, OS sandbox requirement, and its note that a single run finds roughly half of what repeated runs find) and `trailofbits/skills` (`spec-to-code-compliance`, `sharp-edges`, `variant-analysis`, `differential-review`, `fp-check`, `insecure-defaults`, `supply-chain-risk-auditor`, `post-patch-validation`, plus companion plugins `second-opinion`, `static-analysis`, `mutation-testing`, `property-based-testing`, `testing-handbook-skills`, `agentic-actions-auditor`, `audit-context-building`):
 
-| What your prompt does well | Why it works |
+| What the seed prompt does well | Why it works |
 |---|---|
 | Names real skills and real attack-class companion files | Gives the agent a concrete method instead of "find vulns" |
-| "Trace every untrusted datum end-to-end across trust boundaries" | This is the invariant-first method both toolkits use |
-| "Prove each finding with a deterministic reproduction test" | Kills hallucinated findings, which is the biggest failure mode of LLM audits |
-| Adds Trail of Bits post-patch-validation | Catches incomplete fixes and regressions |
+| "Trace every untrusted datum end-to-end across trust boundaries" | Invariant-first method used by both toolkits |
+| "Prove each finding with a deterministic reproduction test" | Best single control against hallucinated findings |
+| Adds Trail of Bits post-patch validation | Catches incomplete fixes and regressions |
 
-| Gap | Consequence | Fix in `prompts/08` and `prompts/09` |
+| Gap in a single-context seed (and in v1) | Consequence | Fix in v2 (`08`, `09`, `12`, `tools/`) |
 |---|---|---|
-| Lists only 3 of the skill's 6 phases (omits structured output, independent record verification, reporting) | No schema-validated `findings.json`; claims never re-checked against source | All 6 phases made explicit |
-| The skill's core idea is **the agent that finds a bug never confirms it**. One chat prompt usually runs as one agent | Hunter and verifier share context and bias, so the disproof step is theatre | Each phase runs in a **fresh session or sub-agent** that reads only artifacts on disk |
-| The skill needs parallel sub-agents and an OS sandbox to run target code | In a plain chat, ledger units get serialized or skipped; the agent may refuse to execute the app | Prompt has a degraded-mode protocol and a "needs_validation" rule |
-| The skill *finds*. It does not fix | "Fixes it itself" in the same prompt means the author grades their own homework | Fix is a separate phase with a separate agent (`09`) |
-| No spec existed for spec-to-code-compliance to compare against | That skill has nothing to check | Spec (`02`) and threat model (`04`) are now inputs |
-| AI/LLM class is only relevant if the app calls an LLM | Wasted budget, or false coverage claims | Recon selects companion files by what the app actually does |
-| No stop condition | Either runs forever or stops after one pass | Rounds are bounded. Pass 2 reads pass 1's ledger. The authors report one run finds roughly half of what repeated runs find |
-| Missing general classes (injection, access control, business logic, supply chain, config) | Only the named companions get hunted | Ledger must cover all of them |
+| Hunter, verifier, and patcher share one context | Disproof is theatre; author grades their own homework | Fresh sub-agents per phase + **different model family** where available (`second-opinion`, else `NOT_VERIFIED: single-model-family`) |
+| No spec or threat model to verify against | `spec-to-code-compliance` has no contract | Frozen `SPEC.md` (`02`) and threat model (`04`) are mandatory inputs |
+| Optional scanners & LLM-only coverage checks | Shared LLM blind spots miss whole bug classes and endpoints | Required **deterministic floor** (Semgrep/CodeQL, osv/audit, gitleaks, ZAP/Nuclei, Schemathesis) + scripted **`entrypoint-enum.mjs`** subset gate |
+| "Deterministic repro test or `needs_validation`" | Races, resource exhaustion, and config flaws die in `needs_validation` | Sidecar **`evidence-tiers.json`**: T1 Executed, T2 Bounded stress (≥20 seeds + measured cost vs spec budget), T3 Static proof (2 verifiers, Medium ceiling) |
+| Diff-only Round 2 satisfied v1's stop rule | A diff-only round cannot see unpatched code, so it reports 0 by construction | Explicit **`RUN-N-FULL` vs `RUN-N-DIFF`** rounds; Round 2 is **FULL** on a new partition/order; stop governed by **`chapman-stop.mjs`** (FULL with 0 new + remaining ≤ 1, or 3 FULL rounds) |
+| Unmeasured effectiveness | "0 findings" is uninterpretable without recall data | Phase **`12`** planted-bug calibration on throwaway branch (`recall < 0.7` or any applicable class at `0` → `"red team inconclusive"`) |
 
-**Verdict: about 6/10 as written. About 9/10 once split across fresh contexts and fed a spec and threat model.**
+> **Honest posture (Rule 4 — no claim without evidence):** v1 previously claimed "6/10 → 9/10" without measurement. v2 removes unmeasured ratings; empirical red-team effectiveness is established only by running Phase `12` planted-bug calibration against a given `pipeline/VERSION`.
 
 ---
 
-## 2. Pipeline shape
+## 2. Pipeline shape (v2)
 
 ```
  BRIEF
    │
+ [00 Guardrails + control plane]  ──► pipeline threat model, sandbox profile, budgets.json,
+   │  GATE G0                         protected-paths.txt, hash-chained docs/gate-ledger.jsonl
    ▼
-[01 Intake + Research] ──► evidence ledger, ranked ideas, differentiation thesis
-   │  GATE G1: every claim has a verified quote; ≥5 competitors; ≥10 quotes; ≥3 rejected ideas
+ [01 Research (quarantined)]  ──► Stage A Reader (web only, NO shell/write, JSON only)
+   │                              → Stage B/C quote-verify.mjs (snapshots + substring check)
+   │  GATE G1: ≥5 incumbents & ≥10 VERIFIED quotes (≥3 domains), not-found rate ≤20%
    ▼
-[02 Spec] ──► SPEC.md (REQ/SEC/NFR IDs, Given/When/Then, data-flow table, budgets, slices)
-   │  GATE G2: trace-check passes structure; reviewer agent can't find an untestable requirement
+ [02 Spec] ──► SPEC.md (REQ/SEC/NFR-nnn, EARS, GWT, info-flow, numeric budgets, slices)
+   │  GATE G2: trace-check (11 weasel terms, ID format); fresh testability review
+   ├──► [H1 Decision Digest] (non-blocking 1-page summary; unreviewed items go to FINAL-REPORT)
    ▼
-[03 Design + UX]    [04 Architecture + Threat model]   (parallel, both read SPEC)
-   │  G3: no-AI-tells review     │  G4: every entry point has abuse cases + controls
-   └───────────────┬─────────────┘
-                   ▼
-[05 Test strategy + scaffolding] ──► failing tests derived from acceptance criteria + walking skeleton
-   │  GATE G5: every REQ has ≥1 tagged test (red). Clean-DB journey harness runs.
+ [03 Design + UX + SPIKE]  ║  [04 Architecture + Threat model]   (parallel, both read SPEC)
+   │  G3: rendered spike   ║    G4: abuse cases, authz matrix,
+   │      360/1280, cross- ║        numeric limits, install-script allowlist
+   │      model review     ║
+   └──────────┬────────────┘
+              ▼
+         [FZ Spec Freeze]  ──► spec-freeze.mjs (SHA-256 baseline; edits need CHANGES.md + tests)
+              ▼
+ [05 Test strategy + scaffold] ──► red baseline + trace-check --baseline docs/05-test/baseline.json
+   │  GATE G5: 0 uncovered REQs, 0 skips, 0 tautologies, baseline frozen, walking skeleton green
    ▼
-[06 Build in vertical slices]  ◄──────────────┐
-   │  per slice: red → green → refactor →      │ max 3 repair loops, then log in blockers.md
-   │  full gate run → commit                   │
-   ▼                                           │
-[07 QA / Verification sweep] (fresh agent) ────┘ defects go back to 06
-   │  GATE G7: all flows pass on clean DB; flow-of-information matrix green;
-   │           a11y/perf budgets met; mutation score ≥ threshold
+ [06 Build in vertical slices] ◄────────────────────┐
+   │  per slice: red → green → refactor →           │ max 3 repair loops + per-slice budget cap
+   │  tripwire.sh (SAST, secrets, osv, baseline,    │
+   │  spec-freeze, protected-paths, incremental     │
+   │  Stryker mutation) + fresh diff review on      │
+   │  boundary slices → commit                      │
+   ▼                                                │
+ [07 QA / Verification sweep] (fresh, cross-model) ─┘ blockers/majors go back to 06
+   │  GATE G7: clean-room, 3× flake, compliance, canary matrix, DAST baseline, API fuzz, mutation
    ▼
-[08 Red team] Cloudflare 6 phases + ToB spec-compliance / sharp-edges / variant-analysis
-   │  (recon → hunt waves → coverage critics → disprove → findings.json → record-verify → report)
+ [08 Red team v2]  floor → entrypoint-enum → hunt → cross-model verify → T1/T2/T3 → report
+   │
+ [09 Patch + post-patch validation] (fresh, cross-model) ──► fixes must kill their own mutants
+   │  Rounds: FULL → patch → FULL (new partition) → FULL or DIFF; chapman-stop.mjs
+   │  GATE G9: FULL round 0 new + remaining ≤ 1 (or 3 FULL rounds)
    ▼
-[09 Patch + post-patch validation] (fresh agent) → re-run 08 on the diff → loop ≤3 rounds
-   │  GATE G9: 0 confirmed findings; every fix has a fail-before/pass-after test in tests/security
+ [10 Release readiness + handoff] ──► build, /api/health, ledger verify, SBOM, FINAL-REPORT.md
+   │  GATE G10
    ▼
-[10 Release readiness + handoff] → final compliance, build, health check, honest limitations report
+ [11 Deploy + post-deploy verification] ──► buildId identity, staging ×3 smoke, real headers/CSP,
+   │  GATE G11                              rollback drill, migration safety, synthetic alert test
+   ▼
+ [12 Pipeline evaluation + calibration] ──► raw metrics.json, planted-bug calibration (per VERSION),
+      GATE G12                              retro.md, evidence-linked prompt-changes.md
 ```
 
 ---
 
-## 3. Operating rules (these make the pipeline work)
+## 3. Operating rules & enforcement (prose → mechanical)
 
 1. **Artifacts are the interface.** Each phase reads files from `docs/` and writes files to `docs/`. No phase relies on chat memory.
-2. **Builder ≠ verifier.** Phases 07, 08, 09 and every disproof step must run in a fresh context. The spec reviewer must not be the spec author.
-3. **Every gate is mechanical where possible.** Use `tools/trace-check.mjs`, `tsc`, `npm run build`, test runners, and the skill validators. Do not accept "looks good".
-4. **No claim without evidence.** Research needs URLs and dates. Findings need a failing test. UX claims need screenshots.
-5. **Decide, don't ask.** Ambiguity is resolved with a recommendation, logged in `docs/00-intake/assumptions.md` with the alternative rejected and why. A human can overrule later.
-6. **Bounded loops.** Repair ≤3 per defect. Red-team rounds ≤3. Then escalate to `docs/blockers.md`.
-7. **State machine.** `docs/progress.json` records phase, gate status, commit SHA and open blockers. The orchestrator resumes from it.
-8. **Fail closed.** If a gate cannot be evaluated (no sandbox, no browser), mark it `NOT_VERIFIED`, never `passed`.
+2. **Builder ≠ verifier (and cross-model where available).** Phases `07`, `08`, `09`, `03` G3 review, `06` boundary-slice differential reviews, and every disproof step run in fresh contexts with logged file manifests (`filesGivenToVerifier[]`), using a different model family where available (else explicit `NOT_VERIFIED: single-model-family`).
+3. **Every gate is mechanical where possible.** Never accept "looks good" or self-reports — the orchestrator runs commands via `gate-ledger.mjs run`.
+4. **No claim without evidence.** Research quotes are substring-verified against stored snapshots (`quote-verify.mjs`). Findings carry T1/T2/T3 evidence tiers. UX claims require rendered screenshots (including the Phase `03` design spike).
+5. **Decide, don't ask — with a non-blocking checkpoint.** Ambiguities are logged in `docs/00-intake/assumptions.md`; after G2, `docs/02-spec/decision-digest.md` gives humans a cheap, non-blocking override point (`unreviewed` decisions surface in `FINAL-REPORT.md`).
+6. **Bounded loops & budgets.** Repair ≤3 per defect, red-team FULL rounds ≤3, and per-phase/per-slice token/time/tool caps in `docs/00-control/budgets.json`. Escalate to `docs/blockers.md`.
+7. **Schema-validated state & tamper-evident ledger.** `docs/progress.json` conforms to `pipeline/schemas/progress.schema.json`; `docs/gate-ledger.jsonl` is append-only and SHA-256 hash-chained.
+8. **Fail closed.** If a tool, sandbox, browser, staging host, or second model family is unavailable, record `NOT_VERIFIED` with the exact command a human should run — never `passed`.
+
+| Rule | v1 enforcement | v2 enforcement | Tool / Status |
+|---|---|---|---|
+| Every requirement has a real test | regex on `@req` text | Standalone comment-line tag + real uncommented non-tautological assertion + 0 skips | `tools/trace-check.mjs` (**BUILT & self-tested**) |
+| Never weaken or delete a test | prose | `--check-baseline` + `protected-paths-check.mjs` + OS write-deny (where host supports) | `trace-check.mjs`, `protected-paths-check.mjs` (**BUILT & self-tested**); OS write-deny host-dependent |
+| Gates aren't passed from memory | prose | Hash-chained `gate-ledger.jsonl` written via `gate-ledger.mjs run` | `tools/gate-ledger.mjs` (**BUILT & self-tested**) |
+| Spec does not drift silently | prose | Content-hashed freeze requiring `CHANGES.md` + `Affected tests:` | `tools/spec-freeze.mjs` (**BUILT & self-tested**) |
+| Every research quote is real | URL string | Stored snapshots + whitespace/Unicode normalized substring match + ≤20% `not-found` cap | `tools/quote-verify.mjs` (**BUILT & self-tested**) |
+| Coverage ledger covers attack surface | LLM critic only | Script-enumerated `entrypoints.json ⊆ coverage-ledger.json` before LLM critics | `tools/entrypoint-enum.mjs` (**BUILT & self-tested**) |
+| Red team ran enough rounds | "diff round yields 0" | FULL/FULL/FULL-or-DIFF + Chapman capture–recapture + Phase `12` recall calibration | `tools/chapman-stop.mjs` (**BUILT & self-tested**); calibration prompt in `12` |
+| Research text can't steer tool agents | nothing | Stage A Reader has web tools ONLY (no shell/file write), JSON-only schema validated | Schema check in `quote-verify.mjs` (**BUILT**); tool restriction enforced by host platform |
+| Security & mutation checked while building | builder self-review | Per-slice `tripwire.sh` + incremental Stryker + fresh boundary differential review | `tools/tripwire.sh` (**BUILT & self-tested**); external scanners (`semgrep`, `gitleaks`, `stryker`) installed in project |
+| Verifier is truly independent | fresh context only | Fresh context + logged `filesGivenToVerifier[]` + different model family (or `NOT_VERIFIED`) | Logged in `gate-ledger.mjs` (**BUILT**); cross-model routing depends on host |
 
 ---
 
-## 4. Steps you were missing (now included)
+## 4. Mechanical tools in `pipeline/tools/`
 
-| Missing step | Where |
-|---|---|
-| Assumptions / ADR log (so "don't ask" stays auditable) | 01, 04 |
-| Threat model **before** code (shift-left), which also makes red-team recon cheaper | 04 |
-| Requirement ↔ test traceability matrix, mechanically checked | 02, 05, `tools/` |
-| Test-first scaffolding and a **walking skeleton** (end-to-end thin slice first to expose blockers early) | 05, 06 |
-| Information-flow tests using canary values | 05, 07 |
-| Mutation testing, so coverage % can't be gamed | 05, 07 |
-| Property-based and concurrency/race tests | 05 |
-| Resilience tests (DB down, timeouts, retries, idempotency) | 05, 07 |
-| Accessibility (WCAG 2.2 AA), performance budgets, visual regression | 03, 05, 07 |
-| Migration up/down and seed tests | 05, 10 |
-| Dependency/supply-chain vetting, SBOM, secret scan | 04, 08, 10 |
-| Observability (structured logs without PII, health checks, error taxonomy) | 02, 10 |
-| Differential re-audit of patches (so fixes don't introduce new bugs) | 09 |
-| Honest "known limitations" report | 10 |
-| Post-release feedback loop (real users, real telemetry) | 10 |
+Verify all tools before running a pipeline:
+```bash
+node pipeline/tools/run-selftests.mjs
+# or from repo root:
+npm run test:pipeline
+```
+
+| Script | Purpose | Self-test |
+|---|---|---|
+| `trace-check.mjs` | Spec lint (3-digit IDs, 11 weasel words), standalone `@req` tags, comment-stripped real assertions, tautology & skip rejection, `--baseline` / `--check-baseline` | `trace-check.selftest.mjs` |
+| `gate-ledger.mjs` | Append-only SHA-256 hash-chained `docs/gate-ledger.jsonl` (`init`, `run`, `record`, `verify`) | `gate-ledger.selftest.mjs` |
+| `quote-verify.mjs` | Phase `01` Stage A schema validation, Stage B HTTP snapshot capture (`--fetch`), Stage C normalized substring quote check & >20% `not-found` fail gate | `quote-verify.selftest.mjs` |
+| `spec-freeze.mjs` | SHA-256 freeze of `SPEC.md` (`freeze`) and drift detection requiring `CHANGES.md` + `Affected tests:` (`verify`) | `spec-freeze.selftest.mjs` |
+| `entrypoint-enum.mjs` | Deterministic Next.js/TS attack-surface scan (`route.ts`, `"use server"`, `middleware`/`proxy`, dynamic pages, form actions, `process.env`, raw SQL, `fetch`) + `check-ledger` subset gate | `entrypoint-enum.selftest.mjs` |
+| `chapman-stop.mjs` | Capture–recapture stop-rule calculator (`N̂ = ((nA+1)(nB+1))/(m+1) − 1`), enforces FULL-only stop, 3-FULL cap, and optimistic-bound caveat | `chapman-stop.selftest.mjs` |
+| `protected-paths-check.mjs` | Git-diff enforcement verifying build agents did not modify/delete/rename existing `tests/**`, `pipeline/tools/**`, `docs/gate-ledger.jsonl`, `docs/progress.json`, `docs/00-control/**`, or `docs/05-test/baseline.json` | `protected-paths-check.selftest.mjs` |
+| `tripwire.sh` | Per-slice deterministic check runner (types, lint, build, trace-baseline, spec-freeze, protected-paths, SAST, secrets, deps, incremental mutation, walking skeleton) with fail-closed `NOT_VERIFIED` and `--strict` mode | `tripwire.selftest.mjs` |
 
 ---
 
 ## 5. What an autonomous run can and cannot do
 
-- **It can:** research competitors and public discussions, write a rigorous spec, build, test, audit, and patch.
-- **It cannot:** replace real user research or usability testing. "Well researched UX" means public evidence, established heuristics and walkthroughs. `prompts/03` includes a 5-user test script for when you can run one.
-- **It cannot** reliably audit its own work in one context. Use fresh sessions.
-- **Practical limit:** a single chat turn has a tool-call budget (about 75 steps here). Run **one phase per session** and let `docs/progress.json` carry state.
+- **It can:** secure its own execution profile, quarantine web research and verify quotes, author a frozen spec, render a design spike, build with per-slice tripwires, test, run a deterministic scanner floor + multi-round red team, patch with mutation checks, verify staging deploys, and measure its own metrics.
+- **It cannot:** replace real human user research, assistive-technology testing with real users, or a human penetration test. Label heuristics reviews as heuristics reviews, and use `NOT_VERIFIED` for anything outside the sandbox.
+- **It cannot** reliably audit its own work in one context — always use fresh sessions and different model families where available.
+- **Practical limit:** run **one phase per fresh session** and let `docs/progress.json` + `docs/gate-ledger.jsonl` carry verified state.
 
 ---
 
 ## 6. How to run
 
-**v2 (recommended, executable):**
+1. Verify the mechanical gate tools first:
+   ```bash
+   node pipeline/tools/run-selftests.mjs
+   ```
+2. Create `docs/00-intake/brief.md` with your product brief.
+3. Run `pipeline/prompts/00-orchestrator.md` in an agent with sub-agent support, OR execute `00-guardrails.md` followed by `01` through `12` sequentially in fresh sessions.
+4. Install the security skills named in `08-red-team.md` following each repo's README (`cloudflare/security-audit-skill`, `trailofbits/skills`). Every prompt includes a fallback procedure when a skill is absent.
+5. Check traceability and ledger integrity at any point:
+   ```bash
+   node pipeline/tools/trace-check.mjs docs/02-spec/SPEC.md tests --allow-uncovered
+   node pipeline/tools/gate-ledger.mjs verify docs/gate-ledger.jsonl
+   ```
 
-1. `node pipeline/bin/pipeline.mjs init` in the target repo, then edit `pipeline.config.json`.
-2. Drive one phase per fresh agent session with `phase start` → prompt → `gate` → `phase done`. `pipeline next` prints what to do.
-3. Read [`RUNBOOK.md`](./RUNBOOK.md) for every command, and `prompts/v2-99-orchestrator.md` for the loop a driving model should follow.
+Default stack assumed by the prompts: Next.js App Router, Drizzle + Postgres, Vitest, fast-check, Playwright, axe-core, Stryker, Semgrep, gitleaks, osv-scanner, OWASP ZAP/Nuclei, Schemathesis. Swap commands if your repo differs.
 
-**v1 (prose only, kept for reference):**
+---
 
-1. Create `docs/00-intake/brief.md` with your brief.
-2. Run `prompts/00-orchestrator.md` for end-to-end runs in agents with sub-agent support. Otherwise paste prompts `01` to `10` in order, one per fresh session.
-3. Install the skills the prompts name, following each repo's README: `cloudflare/security-audit-skill` and `trailofbits/skills`. If a skill is missing, each prompt has a fallback checklist.
-4. Check status with: `node pipeline/tools/trace-check-v2.mjs docs/02-spec/SPEC.md tests`
-   (`--allow-uncovered` exists only for the spec-freeze structure run: it prints
-   `PASS (structure only; not a coverage claim)` and `trace:check` never passes it)
+## 7. v2 Amendments (traceability to review findings R-01–R-15)
 
-Default stack assumed by the prompts: Next.js App Router, Drizzle + Postgres, Vitest, fast-check, Playwright, axe-core, Stryker. Swap if your repo differs.
+Every v2 change addresses a specific finding from the independent review in `comprehensive-development-lifecycle-prompts/content/REVIEW-AND-V2.md`:
+
+- **R-01 (High):** Hardened `trace-check.mjs` (standalone tag lines, comment stripping before assertion scanning, tautology rejection, skip/todo/xfail errors, zero-requirement explanation, 17-case self-test checking both exit codes and exact diagnostic messages).
+- **R-02 (High):** Phase `00-guardrails.md`, frozen test baseline (`trace-check.mjs --baseline/--check-baseline`), `protected-paths-check.mjs`, hash-chained `gate-ledger.mjs`, logged verifier context manifests (`filesGivenToVerifier[]`).
+- **R-03 (High):** Resolved stop-rule contradiction between `00` and `08`; explicit `RUN-N-FULL` vs `RUN-N-DIFF` rounds; Round 2 is FULL on a new partition/order; `chapman-stop.mjs` implements Chapman capture–recapture (`N̂ = ((nA+1)(nB+1))/(m+1) − 1`, stop only on FULL round with 0 new + remaining ≤ 1, or 3 FULL rounds).
+- **R-04 (High):** Pipeline threat model & per-phase sandbox profile (`00-guardrails.md`); two-stage quarantined Phase `01` research (Reader without shell/file-write → JSON → Synthesiser); `--ignore-scripts` default with `dependency-vetting.md` Install-Script Allowlist; OSS repos read-only.
+- **R-05 (Medium):** `quote-verify.mjs` stores HTTP snapshots with SHA-256 hashes, verifies normalized quotes as substrings, fails if `not-found` rate > 20%; G1 counts only verified quotes from ≥3 distinct domains.
+- **R-06 (Medium):** Cross-model verification (`second-opinion` / different model family) for G3, `06` boundary slices, `07`, `08` verifiers, and `09` post-patch validation; explicit `NOT_VERIFIED: single-model-family` when unavailable.
+- **R-07 (Medium):** Required deterministic floor in `07` and `08` (Semgrep/CodeQL, `osv-scanner`/`npm audit`, `gitleaks` on tree + git history, ZAP/Nuclei DAST baseline on sandboxed prod build, Schemathesis API fuzzing) producing `scanner-leads.json` (leads, never findings).
+- **R-08 (Medium):** `entrypoint-enum.mjs` scans attack surface into `entrypoints.json` and enforces `entrypoints.json ⊆ coverage-ledger.json` by script before LLM coverage critics run.
+- **R-09 (Medium):** Evidence tiers sidecar (`evidence-tiers.json` + `pipeline/schemas/evidence-tiers.schema.json`): **T1 Executed**, **T2 Bounded stress** (≥20 seeds + measured cost vs spec budget), **T3 Static proof** (explicit controls-checked list, 2 independent verifiers, Medium ceiling); `findings.json` schema preserved intact.
+- **R-10 (Medium):** Removed unmeasured "6/10 → 9/10" rating; added Phase `12` planted-bug calibration on throwaway branch `calibration/<pipeline-version>` (`pipeline/VERSION`), threshold ≥ 0.70 overall and > 0 per applicable class.
+- **R-11 (Medium):** Per-slice deterministic `tripwire.sh` + incremental Stryker mutation on changed files + fresh boundary-slice differential review in `06`; fixes in `09` must kill their own mutants.
+- **R-12 (Low–Medium):** Phase `03` rendered design spike (signature element + empty + error states, 360/1280 px screenshots before G3), token lint, and `spec-freeze.mjs` content-hashed Spec Freeze after G2/G3/G4.
+- **R-13 (Low–Medium):** Non-blocking Decision Digest (`DECISION-DIGEST.template.md` → `docs/02-spec/decision-digest.md`) after G2; unreviewed decisions surfaced in `FINAL-REPORT.md`.
+- **R-14 (Low):** New Phase `11` (Deploy + Post-Deploy Verification: `/api/health` build ID, staging ×3 smoke, real-origin headers/CSP, rollback drill, migration safety, synthetic alert test) and Phase `12` (Pipeline Evaluation + Calibration).
+- **R-15 (Low):** 11-term weasel-word lint (ignoring backticked identifiers), 3-digit requirement ID format validation, strict JSON Schemas in `pipeline/schemas/` (`progress.schema.json`, `budgets.schema.json`, `gate-ledger-entry.schema.json`, `extract.schema.json`, `evidence-tiers.schema.json`), and per-slice budget caps.
+
+### Honest residual risks v2 does not remove
+- **Same-model correlation** remains whenever only one model family is available (flagged via `NOT_VERIFIED: single-model-family`, and Chapman estimates remain optimistic).
+- **Regex/heuristic limits in tools:** `trace-check.mjs` and `entrypoint-enum.mjs` are lightweight static scanners, not full TypeScript AST/type-graph analyzers — a determined actor can still write weak non-tautological assertions like `expect(x).toBeDefined()`, which is why per-slice incremental mutation testing (Stryker) is paired with `trace-check.mjs`.
+- **Host sandbox enforcement:** OS-level write-deny mounts, network egress allowlists, and tool-stripped sub-agent contexts depend on the host agent platform; where the host cannot enforce them, `guardrails.md` logs `NOT_VERIFIED` and post-hoc git/ledger tools detect tampering instead of preventing it upfront.
+- **Real human validation:** usability studies, assistive-technology testing with real users, and human penetration tests remain outside any automated pipeline.
+- **Minimum viable subset for small projects:** if full Phases `00`–`12` are heavier than a small project warrants, the highest-leverage core is `trace-check.mjs` + `--check-baseline`, the `08`/`09` FULL-round + `chapman-stop.mjs` rule, and `00-guardrails.md` before any open-web research.
