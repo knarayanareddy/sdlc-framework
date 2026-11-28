@@ -1,246 +1,122 @@
 #!/usr/bin/env node
-// gate-ledger: append-only, hash-chained gate ledger for the SDLC pipeline (v2-00 / R-02).
-//
-// Each line in docs/gate-ledger.jsonl is a JSON object:
-//   { timestamp, phase, gate, status, command, exitCode, commit,
-//     filesGivenToVerifier, modelFamily, note, prevHash, hash }
-// where hash = sha256(prevHash + "\n" + canonicalJsonWithoutHash).
-//
-// Usage:
-//   node pipeline/tools/gate-ledger.mjs init <ledgerPath> [--force] [--model <family>]
-//   node pipeline/tools/gate-ledger.mjs record <ledgerPath> --phase <NN> --gate <Gx>
-//     --status <passed|failed|NOT_VERIFIED> --command <cmd> --exit <int> --model <family>
-//     [--files f1,f2] [--commit <sha>] [--note <text>]
-//   node pipeline/tools/gate-ledger.mjs run <ledgerPath> --phase <NN> --gate <Gx>
-//     --command <cmd> --model <family> [--files f1,f2] [--commit <sha>] [--note <text>]
-//   node pipeline/tools/gate-ledger.mjs verify <ledgerPath>
+// Gate ledger CLI: verify | show | append | demo
+//   node pipeline/tools/gate-ledger.mjs verify --path docs/gate-ledger.jsonl [--progress docs/progress.json] [--require-hmac]
+//   node pipeline/tools/gate-ledger.mjs demo        # tamper test, exit 0 when tampering is caught
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { appendLedger, readLedger, readLedgerSafe, verifyLedger } from "./lib/ledger.mjs";
+import { STATUSES } from "./lib/gates.mjs";
+import { fail, ok, paint, parseArgs, readJson } from "./lib/common.mjs";
 
-const GENESIS_PREV = "0".repeat(64);
-const VALID_GATES = new Set(["GENESIS", "G0", "G1", "G2", "G3", "G4", "G5", "G7", "G9", "G10", "G11", "G12"]);
-const VALID_STATUSES = new Set(["passed", "failed", "NOT_VERIFIED"]);
-const VALID_PHASE = /^(?:0[0-9]|1[0-2])$/;
+const { flags, positional } = parseArgs();
+const command = positional[0] ?? "verify";
 
-function flagValue(argv, name) {
-  const i = argv.indexOf(name);
-  return i >= 0 ? argv[i + 1] : undefined;
-}
+function tamperDemo() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ledger-demo-"));
+  const file = path.join(dir, "gate-ledger.jsonl");
+  appendLedger(file, { phase: "00", gate: "G0", status: "passed", command: "true", exitCode: 0, commit: "abc1234" });
+  appendLedger(file, { phase: "01", gate: "G1", status: "passed", command: "true", exitCode: 0, commit: "abc1234" });
 
-function detectGitCommit() {
-  const r = spawnSync("git", ["rev-parse", "--short=12", "HEAD"], { encoding: "utf8" });
-  if (r.status === 0 && r.stdout.trim()) return r.stdout.trim();
-  return "no-git";
-}
+  const clean = verifyLedger(file);
+  const lines = fs.readFileSync(file, "utf8").trim().split("\n");
+  lines[0] = lines[0].replace('"passed"', '"failed"');
+  fs.writeFileSync(file, `${lines.join("\n")}\n`);
+  const tampered = verifyLedger(file);
 
-function canonicalPayload(entry) {
-  const ordered = {
-    timestamp: entry.timestamp,
-    phase: entry.phase,
-    gate: entry.gate,
-    status: entry.status,
-    command: entry.command,
-    exitCode: entry.exitCode,
-    commit: entry.commit,
-    filesGivenToVerifier: entry.filesGivenToVerifier,
-    modelFamily: entry.modelFamily,
-    note: entry.note,
-    prevHash: entry.prevHash,
-  };
-  return JSON.stringify(ordered);
-}
-
-function computeHash(entry) {
-  return crypto
-    .createHash("sha256")
-    .update(entry.prevHash + "\n" + canonicalPayload(entry))
-    .digest("hex");
-}
-
-function validateAndReadLedger(ledgerPath) {
-  if (!fs.existsSync(ledgerPath)) {
-    return { ok: false, errors: [`ledger not found: ${ledgerPath}`], entries: [] };
-  }
-  const raw = fs.readFileSync(ledgerPath, "utf8");
-  const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
-  if (lines.length === 0) {
-    return { ok: false, errors: ["ledger is empty (missing GENESIS entry)"], entries: [] };
-  }
-  const errors = [];
-  const entries = [];
-  let expectedPrev = GENESIS_PREV;
-
-  for (let idx = 0; idx < lines.length; idx++) {
-    const lineNo = idx + 1;
-    let entry;
-    try {
-      entry = JSON.parse(lines[idx]);
-    } catch (err) {
-      errors.push(`line ${lineNo}: invalid JSON (${err.message})`);
-      break;
-    }
-    if (idx === 0 && entry.gate !== "GENESIS") {
-      errors.push(`line 1: first entry must be gate GENESIS (got '${entry.gate}')`);
-    }
-    if (idx > 0 && entry.gate === "GENESIS") {
-      errors.push(`line ${lineNo}: duplicate GENESIS entry`);
-    }
-    if (!VALID_GATES.has(entry.gate)) errors.push(`line ${lineNo}: unknown gate '${entry.gate}'`);
-    if (!VALID_STATUSES.has(entry.status)) errors.push(`line ${lineNo}: invalid status '${entry.status}'`);
-    if (typeof entry.phase !== "string" || !VALID_PHASE.test(entry.phase)) {
-      errors.push(`line ${lineNo}: invalid phase '${entry.phase}'`);
-    }
-    if (typeof entry.command !== "string") errors.push(`line ${lineNo}: command must be a string`);
-    if (!Number.isInteger(entry.exitCode)) errors.push(`line ${lineNo}: exitCode must be an integer`);
-    if (typeof entry.commit !== "string" || !entry.commit) errors.push(`line ${lineNo}: commit must be non-empty`);
-    if (!Array.isArray(entry.filesGivenToVerifier)) {
-      errors.push(`line ${lineNo}: filesGivenToVerifier must be an array`);
-    }
-    if (typeof entry.modelFamily !== "string" || !entry.modelFamily) {
-      errors.push(`line ${lineNo}: modelFamily must be non-empty`);
-    }
-    if (entry.prevHash !== expectedPrev) {
-      errors.push(`line ${lineNo}: prevHash mismatch (expected ${expectedPrev.slice(0, 12)}..., got ${String(entry.prevHash).slice(0, 12)}...)`);
-    }
-    const expectedHash = computeHash(entry);
-    if (entry.hash !== expectedHash) {
-      errors.push(`line ${lineNo}: hash mismatch (tampering or corruption detected)`);
-    }
-    expectedPrev = typeof entry.hash === "string" ? entry.hash : "";
-    entries.push(entry);
-  }
-  return { ok: errors.length === 0, errors, entries };
-}
-
-function appendEntry(ledgerPath, entryWithoutHash) {
-  const hash = computeHash(entryWithoutHash);
-  const full = { ...entryWithoutHash, hash };
-  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-  fs.appendFileSync(ledgerPath, JSON.stringify(full) + "\n", "utf8");
-  return full;
-}
-
-const argv = process.argv.slice(2);
-const cmd = argv[0];
-const ledgerPath = argv[1];
-
-if (!cmd || !ledgerPath || !["init", "record", "run", "verify"].includes(cmd)) {
-  console.error("Usage: gate-ledger.mjs <init|record|run|verify> <ledgerPath> [options]");
-  process.exit(2);
-}
-
-if (cmd === "init") {
-  const force = argv.includes("--force");
-  if (fs.existsSync(ledgerPath) && !force) {
-    console.error(`ledger already exists: ${ledgerPath} (use --force to overwrite)`);
-    process.exit(2);
-  }
-  fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-  fs.writeFileSync(ledgerPath, "", "utf8");
-  const entry = appendEntry(ledgerPath, {
-    timestamp: new Date().toISOString(),
-    phase: "00",
-    gate: "GENESIS",
-    status: "passed",
-    command: "gate-ledger init",
-    exitCode: 0,
-    commit: flagValue(argv, "--commit") ?? detectGitCommit(),
-    filesGivenToVerifier: [],
-    modelFamily: flagValue(argv, "--model") ?? "orchestrator",
-    note: flagValue(argv, "--note") ?? "genesis",
-    prevHash: GENESIS_PREV,
-  });
-  console.log(`GENESIS written: ${entry.hash.slice(0, 16)} (${ledgerPath})`);
-  process.exit(0);
-}
-
-if (cmd === "verify") {
-  const res = validateAndReadLedger(ledgerPath);
-  if (!res.ok) {
-    for (const e of res.errors) console.log(`PROBLEM ${e}`);
-    console.log("RESULT: FAIL");
+  console.log(`clean chain:    ${clean.ok ? "ok" : `broken (${clean.error})`}`);
+  console.log(`after tamper:   ${tampered.ok ? "ok (BAD: the edit was not detected)" : `broken as expected (${tampered.error})`}`);
+  if (!clean.ok || tampered.ok) {
+    console.error(paint.red("RESULT: FAIL - the ledger does not detect edits"));
     process.exit(1);
   }
-  const last = res.entries[res.entries.length - 1];
-  console.log(`entries: ${res.entries.length}  head: ${last.hash.slice(0, 16)}  RESULT: PASS`);
-  process.exit(0);
+  ok("RESULT: PASS - a single edited line breaks the chain");
 }
 
-// record or run
-const existing = validateAndReadLedger(ledgerPath);
-if (!existing.ok) {
-  console.error("cannot append to invalid or missing ledger:");
-  for (const e of existing.errors) console.error(`  ${e}`);
-  process.exit(1);
-}
+switch (command) {
+  case "verify": {
+    const file = flags.path ?? "docs/gate-ledger.jsonl";
+    if (!fs.existsSync(file)) fail(`no ledger at ${file}`);
 
-const phase = flagValue(argv, "--phase");
-const gate = flagValue(argv, "--gate");
-const command = flagValue(argv, "--command");
-const modelFamily = flagValue(argv, "--model");
-const commit = flagValue(argv, "--commit") ?? detectGitCommit();
-const note = flagValue(argv, "--note") ?? "";
-const filesRaw = flagValue(argv, "--files");
-const filesGivenToVerifier = filesRaw
-  ? filesRaw.split(",").map((s) => s.trim()).filter(Boolean)
-  : [];
+    // Cross-checking against progress.json is what catches a truncated tail: the remaining
+    // chain is still valid, so the chain alone can never notice deleted entries.
+    let progressPath = flags.progress ?? null;
+    if (!progressPath) {
+      const sibling = path.join(path.dirname(file), "progress.json");
+      if (path.basename(file) === "gate-ledger.jsonl" && fs.existsSync(sibling)) progressPath = sibling;
+    }
+    let progress = null;
+    if (progressPath) {
+      if (!fs.existsSync(progressPath)) fail(`--progress ${progressPath} does not exist`);
+      progress = readJson(progressPath);
+    }
 
-if (!phase || !VALID_PHASE.test(phase)) {
-  console.error("--phase must be 00..12");
-  process.exit(2);
-}
-if (!gate || !VALID_GATES.has(gate) || gate === "GENESIS") {
-  console.error("--gate must be one of G0, G1, G2, G3, G4, G5, G7, G9, G10, G11, G12");
-  process.exit(2);
-}
-if (!command) {
-  console.error("--command is required");
-  process.exit(2);
-}
-if (!modelFamily) {
-  console.error("--model is required (e.g. 'claude', 'gpt', 'gemini', 'script-only')");
-  process.exit(2);
-}
-
-let status;
-let exitCode;
-
-if (cmd === "record") {
-  status = flagValue(argv, "--status");
-  const exitStr = flagValue(argv, "--exit");
-  exitCode = exitStr !== undefined ? Number(exitStr) : NaN;
-  if (!VALID_STATUSES.has(status)) {
-    console.error("--status must be passed, failed, or NOT_VERIFIED");
-    process.exit(2);
+    const { entries, error } = readLedgerSafe(file);
+    if (error) {
+      console.log(`entries: ${entries.length}  chain: BROKEN`);
+      console.log(paint.red(`PROBLEM ${error}`));
+      console.log("RESULT: FAIL");
+      process.exit(1);
+    }
+    const result = verifyLedger(file, { progress, requireHmac: Boolean(flags["require-hmac"]) });
+    const withoutManifest = entries.filter((e) => !e.filesGivenToVerifier).length;
+    const withoutModel = entries.filter((e) => !e.modelFamily).length;
+    const sealedEntries = entries.filter((e) => e.hmac).length;
+    console.log(`entries: ${result.count}  chain: ${result.ok ? "intact" : "BROKEN"}`);
+    if (progress) console.log(`cross-checked against ${progressPath}: ${Object.keys(progress.gates ?? {}).length} gate(s), ${Object.values(progress.phases ?? {}).filter((p) => p?.status === "done").length} phase(s)`);
+    else console.log(paint.yellow("warn: no progress.json to cross-check against, so a truncated tail cannot be detected"));
+    if (result.ok && sealedEntries) console.log(`sealed: ${sealedEntries}/${result.count} entries carry an HMAC`);
+    if (result.ok && !sealedEntries) console.log(paint.yellow("unsealed: no PIPELINE_LEDGER_KEY, so a recomputed chain is not detectable (accidental-edit checksum only)"));
+    if (!result.ok) console.log(paint.red(`PROBLEM ${result.error}`));
+    if (withoutManifest) console.log(paint.yellow(`warn: ${withoutManifest}/${result.count} entries record no filesGivenToVerifier (context manifest missing)`));
+    if (withoutModel) console.log(paint.yellow(`warn: ${withoutModel}/${result.count} entries record no modelFamily (NOT_VERIFIED: single-model-family)`));
+    console.log(result.ok ? "RESULT: PASS" : "RESULT: FAIL");
+    process.exit(result.ok ? 0 : 1);
+    break;
   }
-  if (!Number.isInteger(exitCode)) {
-    console.error("--exit must be an integer");
-    process.exit(2);
+  case "show": {
+    const file = flags.path ?? "docs/gate-ledger.jsonl";
+    const { entries, error } = readLedgerSafe(file);
+    if (error) fail(error);
+    if (flags.json) {
+      console.log(JSON.stringify(entries, null, 2));
+    } else {
+      for (const e of entries) {
+        console.log(`${String(e.seq).padStart(2, "0")} ${e.at} ${String(e.gate ?? "-").padEnd(4)} ${String(e.status).padEnd(13)} exit=${e.exitCode} ${e.command ?? ""}`);
+      }
+    }
+    break;
   }
-} else {
-  // cmd === "run": orchestrator re-runs the command directly and records real exit code
-  const r = spawnSync(command, { shell: true, encoding: "utf8" });
-  if (r.stdout) process.stdout.write(r.stdout);
-  if (r.stderr) process.stderr.write(r.stderr);
-  exitCode = typeof r.status === "number" ? r.status : 1;
-  status = exitCode === 0 ? "passed" : "failed";
+  case "append": {
+    const file = flags.path ?? "docs/gate-ledger.jsonl";
+    const status = flags.status;
+    if (!STATUSES.includes(status)) fail(`--status must be one of ${STATUSES.join(", ")}`);
+    const entry = appendLedger(file, {
+      phase: flags.phase ?? null,
+      gate: flags.gate ?? null,
+      status,
+      command: flags.command ?? null,
+      exitCode: flags.exit === undefined ? null : Number(flags.exit),
+      commit: flags.commit ?? null,
+      evidence: flags.evidence ? String(flags.evidence).split(",").map((s) => s.trim()) : null,
+      filesGivenToVerifier: flags.files ? String(flags.files).split(",").map((s) => s.trim()) : null,
+      modelFamily: flags.model ?? null,
+    });
+    ok(`appended seq=${entry.seq} hash=${entry.hash.slice(0, 12)}…`);
+    break;
+  }
+  case "demo":
+    tamperDemo();
+    break;
+  case "export": {
+    const file = flags.path ?? "docs/gate-ledger.jsonl";
+    const { entries, error } = readLedgerSafe(file);
+    if (error) fail(error);
+    console.log(JSON.stringify({ exportedAt: new Date().toISOString(), entries }, null, 2));
+    break;
+  }
+  default:
+    fail(`unknown command "${command}". Use: verify | show | append | demo | export`);
 }
 
-const prevHash = existing.entries[existing.entries.length - 1].hash;
-const written = appendEntry(ledgerPath, {
-  timestamp: new Date().toISOString(),
-  phase,
-  gate,
-  status,
-  command,
-  exitCode,
-  commit,
-  filesGivenToVerifier,
-  modelFamily,
-  note,
-  prevHash,
-});
-console.log(`RECORDED ${written.gate} (${written.status}, exit ${written.exitCode}) hash=${written.hash.slice(0, 16)}`);
-process.exit(cmd === "run" ? exitCode : 0);
+
