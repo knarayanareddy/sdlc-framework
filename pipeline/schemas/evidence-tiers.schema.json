@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://sdlc-framework.local/schemas/evidence-tiers.schema.json",
+  "title": "Phase 08 Red Team Evidence Tiers Sidecar (docs/08-redteam/run-N/evidence-tiers.json)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["runLabel", "roundType", "hunterModelFamily", "verifierModelFamily", "singleModelFamily", "findings"],
+  "properties": {
+    "runLabel": {
+      "type": "string",
+      "pattern": "^RUN-\\d+-(FULL|DIFF)$"
+    },
+    "roundType": {
+      "type": "string",
+      "enum": ["FULL", "DIFF"]
+    },
+    "hunterModelFamily": { "type": "string", "minLength": 1 },
+    "verifierModelFamily": { "type": "string", "minLength": 1 },
+    "singleModelFamily": { "type": "boolean" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["findingId", "tier", "severity", "verifierModelFamilies"],
+        "properties": {
+          "findingId": { "type": "string", "minLength": 1 },
+          "tier": { "type": "string", "enum": ["T1", "T2", "T3"] },
+          "severity": { "type": "string", "enum": ["Critical", "High", "Medium", "Low"] },
+          "verifierModelFamilies": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "reproTest": { "type": "string" },
+          "stressEvidence": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["seeds", "failures", "failureRate", "measuredCost", "specBudgetRef"],
+            "properties": {
+              "seeds": { "type": "integer", "minimum": 20 },
+              "failures": { "type": "integer", "minimum": 1 },
+              "failureRate": { "type": "number", "minimum": 0, "maximum": 1 },
+              "measuredCost": { "type": "string", "minLength": 1 },
+              "specBudgetRef": { "type": "string", "minLength": 1 }
+            }
+          },
+          "staticProof": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["controlsCheckedAndAbsent", "independentVerifierCount"],
+            "properties": {
+              "controlsCheckedAndAbsent": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "independentVerifierCount": { "type": "integer", "minimum": 2 }
+            }
+          }
+        }
+      }
+    }
+  }
+}
